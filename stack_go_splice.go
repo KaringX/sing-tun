@@ -429,6 +429,11 @@ func (e *goEngine) spliceReadPeer(conn *GoConn) {
 			}
 			conn.finPending = true
 		case errno == 0:
+			if conn.inspection.active() && !e.inspectChain(conn, &conn.transmitStore.chain, buffered, n, true) {
+				conn.transmitStore.shrinkReserve(buffered)
+				e.abortConn(conn, errGoInspectRejected)
+				return
+			}
 			conn.bufferedTail.Store(buffered + uint64(n))
 			goCount(splice.options.WriteCounters, n)
 			if !e.spliceTransmit(conn) {
@@ -648,17 +653,15 @@ func (e *goEngine) handlePacketSpliceEngage(w *GoPacketConn) {
 		N.PutPacketBuffer(packet)
 	}
 	for w.splice != nil {
-		select {
-		case packet := <-natConn.packetChan:
-			packet.Buffer = readOptions.Copy(packet.Buffer)
-			e.packetSpliceUpload(w, packet.Buffer, packet.Destination)
-			e.flushPacketUploads()
-			packet.Buffer.Release()
-			N.PutPacketBuffer(packet)
-		default:
+		packet, loaded := natConn.tryDequeue()
+		if !loaded {
 			e.packetSpliceRead(w)
 			return
 		}
+		buffer := readOptions.Copy(packet.buffer)
+		e.packetSpliceUpload(w, buffer, packet.destination)
+		e.flushPacketUploads()
+		buffer.Release()
 	}
 }
 
