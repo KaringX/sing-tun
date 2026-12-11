@@ -47,6 +47,9 @@ type autoRedirect struct {
 	suPath                  string
 	routeAddressSet         *[]*netipx.IPSet
 	routeExcludeAddressSet  *[]*netipx.IPSet
+	outputMarkMask          uint32
+	ctMarkMask              uint32
+	tunFlowMark             uint32
 	nfqueueHandler          *nfqueueHandler
 	nfqueueEnabled          bool
 	preroutingReject        bool
@@ -56,12 +59,30 @@ type autoRedirect struct {
 	redirectRoutesActive    bool
 	dockerFirewallMonitor   *nftables.Monitor
 	dockerFirewallDone      chan struct{}
-	forwardingRestore       []sysctlState
 }
 
 func NewAutoRedirect(options AutoRedirectOptions) (AutoRedirect, error) {
 	if options.TunOptions.AutoRedirectInputMark == 0 {
 		options.TunOptions.AutoRedirectInputMark = DefaultAutoRedirectInputMark
+	}
+	if options.TunOptions.AutoRedirectOutputMark == 0 {
+		options.TunOptions.AutoRedirectOutputMark = DefaultAutoRedirectOutputMark
+	}
+	if options.TunOptions.AutoRedirectResetMark == 0 {
+		options.TunOptions.AutoRedirectResetMark = DefaultAutoRedirectResetMark
+	}
+	inputMark := options.TunOptions.AutoRedirectInputMark
+	outputMark := options.TunOptions.AutoRedirectOutputMark
+	resetMark := options.TunOptions.AutoRedirectResetMark
+	if inputMark == outputMark || inputMark == resetMark || outputMark == resetMark {
+		return nil, E.New("auto_redirect marks must be distinct")
+	}
+	ctMarkMask := inputMark | outputMark
+	tunFlowMark := ctMarkMask
+	if tunFlowMark == inputMark {
+		tunFlowMark = ctMarkMask &^ outputMark
+	} else if tunFlowMark == outputMark {
+		tunFlowMark = ctMarkMask &^ inputMark
 	}
 	r := &autoRedirect{
 		tunOptions:             options.TunOptions,
@@ -75,6 +96,9 @@ func NewAutoRedirect(options AutoRedirectOptions) (AutoRedirect, error) {
 		customRedirectPortFunc: options.CustomRedirectPort,
 		routeAddressSet:        options.RouteAddressSet,
 		routeExcludeAddressSet: options.RouteExcludeAddressSet,
+		outputMarkMask:         autoRedirectOutputMarkMask(inputMark, outputMark, resetMark),
+		ctMarkMask:             ctMarkMask,
+		tunFlowMark:            tunFlowMark,
 	}
 	if options.TunOptions.NetNs != "" {
 		r.interfaceFinder = &networkNamespaceInterfaceFinder{control.NewDefaultInterfaceFinder(), options.TunOptions}
@@ -164,7 +188,15 @@ func (r *autoRedirect) Start() error {
 		}
 		server := newRedirectServer(r.ctx, r.handler, r.logger, listenAddr)
 		if r.useNFTables && r.enableIPv6 && r.tunOptions.DNSModeOrDefault() == DNSModeHijack {
-			server.packetHandler = r.handler
+			dnsServers, dnsErr := r.tunOptions.Inet6DNSAddress()
+			if dnsErr != nil {
+				return dnsErr
+			}
+			if len(dnsServers) > 0 {
+				server.packetHandler = r.handler
+				server.dnsServer6 = dnsServers[0]
+				server.hijackDNS = len(r.tunOptions.DNSAddress) == 0
+			}
 		}
 		err = runInNetworkNamespace(r.tunOptions.NetNs, server.Start)
 		if err != nil {
@@ -186,8 +218,8 @@ func (r *autoRedirect) Start() error {
 				Logger:     r.logger,
 				Queue:      r.effectiveNFQueue(),
 				InputMark:  r.tunOptions.AutoRedirectInputMark,
-				OutputMark: r.effectiveOutputMark(),
-				ResetMark:  r.effectiveResetMark(),
+				OutputMark: r.tunOptions.AutoRedirectOutputMark,
+				ResetMark:  r.tunOptions.AutoRedirectResetMark,
 				MarkMask:   r.packetMarkMask,
 			}); err != nil {
 				r.logger.Warn("nfqueue not available, pre-match disabled (missing nfnetlink_queue and nft_queue kernel module?): ", err)
@@ -248,7 +280,6 @@ func (r *autoRedirect) Close() error {
 	}
 	if r.useNFTables {
 		_ = runInNetworkNamespace(r.tunOptions.NetNs, func() error {
-			r.restoreForwarding()
 			r.cleanupNFTables()
 			r.cleanupRedirectRoutes()
 			return nil
@@ -257,7 +288,6 @@ func (r *autoRedirect) Close() error {
 			_ = r.networkMonitor.Close()
 		}
 	} else {
-		r.restoreForwarding()
 		r.cleanupIPTables()
 	}
 	return err
@@ -312,40 +342,22 @@ func (r *autoRedirect) redirectPort() uint16 {
 	return r.redirectServer.Port()
 }
 
-func (r *autoRedirect) effectiveOutputMark() uint32 {
-	if r.tunOptions.AutoRedirectOutputMark != 0 {
-		return r.tunOptions.AutoRedirectOutputMark
+func autoRedirectOutputMarkMask(inputMark uint32, outputMark uint32, resetMark uint32) uint32 {
+	mask := outputMark
+	for _, other := range []uint32{inputMark, resetMark} {
+		if other&mask == outputMark {
+			diff := other ^ outputMark
+			mask |= diff & -diff
+		}
 	}
-	return DefaultAutoRedirectOutputMark
-}
-
-func (r *autoRedirect) effectiveResetMark() uint32 {
-	if r.tunOptions.AutoRedirectResetMark != 0 {
-		return r.tunOptions.AutoRedirectResetMark
-	}
-	return DefaultAutoRedirectResetMark
-}
-
-func (r *autoRedirect) effectiveMarkMask() uint32 {
-	return r.tunOptions.AutoRedirectInputMark | r.effectiveOutputMark() | r.effectiveResetMark()
+	return mask
 }
 
 func (r *autoRedirect) packetMarkMask(mark uint32) uint32 {
-	if mark == r.tunOptions.AutoRedirectInputMark || mark == r.effectiveResetMark() {
-		return math.MaxUint32
+	if mark == r.tunOptions.AutoRedirectOutputMark {
+		return r.outputMarkMask
 	}
-	return r.effectiveMarkMask()
-}
-
-func (r *autoRedirect) tunFlowMark() uint32 {
-	inputMark := r.tunOptions.AutoRedirectInputMark
-	outputMark := r.effectiveOutputMark()
-	for _, mark := range []uint32{r.effectiveMarkMask(), r.effectiveResetMark()} {
-		if mark != inputMark && mark != outputMark {
-			return mark
-		}
-	}
-	return inputMark
+	return math.MaxUint32
 }
 
 func (r *autoRedirect) effectiveNFQueue() uint16 {
@@ -359,43 +371,39 @@ func (r *autoRedirect) shouldSkipOutputChain() bool {
 	return len(r.tunOptions.IncludeInterface) > 0 && !common.Contains(r.tunOptions.IncludeInterface, "lo") || common.Contains(r.tunOptions.ExcludeInterface, "lo")
 }
 
-type sysctlState struct {
-	path  string
-	value string
-}
-
 func (r *autoRedirect) enableForwarding() {
 	if runtime.GOOS == "android" {
 		return
 	}
-	enable := func(path string, prepare func() []sysctlState) {
+	write := func(path string, value string, prepare func()) {
 		content, err := os.ReadFile(path)
 		if err != nil {
 			r.logger.Debug(E.Cause(err, "read ", path))
 			return
 		}
-		value := strings.TrimSpace(string(content))
-		if value == "1" {
+		if strings.TrimSpace(string(content)) == value {
 			return
 		}
-		var prepared []sysctlState
 		if prepare != nil {
-			prepared = prepare()
+			prepare()
 		}
-		err = os.WriteFile(path, []byte("1"), 0o644)
+		err = os.WriteFile(path, []byte(value), 0o644)
 		if err != nil {
-			r.logger.Warn(E.Cause(err, "enable ", path))
-			restoreSysctl(prepared)
-			return
+			r.logger.Warn(E.Cause(err, "write ", path))
 		}
-		r.forwardingRestore = append(r.forwardingRestore, sysctlState{path: path, value: value})
-		r.forwardingRestore = append(r.forwardingRestore, prepared...)
 	}
 	if r.enableIPv4 {
-		enable("/proc/sys/net/ipv4/ip_forward", nil)
+		write("/proc/sys/net/ipv4/ip_forward", "1", nil)
+		entries, err := os.ReadDir("/proc/sys/net/ipv4/conf")
+		if err != nil {
+			r.logger.Debug(E.Cause(err, "read /proc/sys/net/ipv4/conf"))
+		}
+		for _, entry := range entries {
+			write("/proc/sys/net/ipv4/conf/"+entry.Name()+"/rp_filter", "0", nil)
+		}
 	}
 	if r.enableIPv6 {
-		enable("/proc/sys/net/ipv6/conf/all/forwarding", r.overruleAcceptRA)
+		write("/proc/sys/net/ipv6/conf/all/forwarding", "1", r.overruleAcceptRA)
 	}
 }
 
@@ -405,13 +413,12 @@ func (r *autoRedirect) enableForwarding() {
 // (addrconf_fixup_forwarding), after which ipv6_accept_ra() requires
 // accept_ra=2; raise interfaces left at the host default of 1 beforehand so
 // SLAAC default routes survive.
-func (r *autoRedirect) overruleAcceptRA() []sysctlState {
+func (r *autoRedirect) overruleAcceptRA() {
 	entries, err := os.ReadDir("/proc/sys/net/ipv6/conf")
 	if err != nil {
 		r.logger.Debug(E.Cause(err, "read /proc/sys/net/ipv6/conf"))
-		return nil
+		return
 	}
-	var restore []sysctlState
 	for _, entry := range entries {
 		if entry.Name() == "all" {
 			continue
@@ -421,27 +428,12 @@ func (r *autoRedirect) overruleAcceptRA() []sysctlState {
 		if err != nil {
 			continue
 		}
-		value := strings.TrimSpace(string(content))
-		if value != "1" {
+		if strings.TrimSpace(string(content)) != "1" {
 			continue
 		}
 		err = os.WriteFile(path, []byte("2"), 0o644)
 		if err != nil {
 			r.logger.Debug(E.Cause(err, "overrule ", path))
-			continue
 		}
-		restore = append(restore, sysctlState{path: path, value: value})
-	}
-	return restore
-}
-
-func (r *autoRedirect) restoreForwarding() {
-	restoreSysctl(r.forwardingRestore)
-	r.forwardingRestore = nil
-}
-
-func restoreSysctl(states []sysctlState) {
-	for _, state := range states {
-		_ = os.WriteFile(state.path, []byte(state.value), 0o644)
 	}
 }
