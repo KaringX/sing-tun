@@ -2,6 +2,7 @@ package tun
 
 import (
 	"context"
+	"maps"
 	"net/netip"
 	"sync"
 	"time"
@@ -15,6 +16,7 @@ type TCPNat struct {
 	addrAccess sync.RWMutex
 	addrMap    map[tcpNatKey]uint16
 	portMap    map[uint16]*TCPSession
+	peakSize   int
 }
 
 type tcpNatKey struct {
@@ -85,6 +87,15 @@ func (n *TCPNat) checkTimeout() {
 			delete(n.portMap, e.port)
 		}
 		e.session.Unlock()
+	}
+	if n.peakSize > mapShrinkThreshold && len(n.portMap) <= n.peakSize/mapShrinkRatio {
+		addrMap := make(map[tcpNatKey]uint16, len(n.addrMap))
+		maps.Copy(addrMap, n.addrMap)
+		portMap := make(map[uint16]*TCPSession, len(n.portMap))
+		maps.Copy(portMap, n.portMap)
+		n.addrMap = addrMap
+		n.portMap = portMap
+		n.peakSize = len(portMap)
 	}
 	n.portAccess.Unlock()
 	n.addrAccess.Unlock()
@@ -169,6 +180,9 @@ func (n *TCPNat) Lookup(source netip.AddrPort, destination netip.AddrPort, flags
 		LastActive:  time.Now(),
 	}
 	n.addrMap[key] = nextPort
+	if len(n.portMap) > n.peakSize {
+		n.peakSize = len(n.portMap)
+	}
 	return nextPort
 }
 
